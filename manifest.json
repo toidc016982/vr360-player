@@ -1,0 +1,19 @@
+{
+  "name": "VR 360 Player",
+  "short_name": "VR 360",
+  "description": "Trình phát video VR 360° / 180° miễn phí cho iPhone và kính VR Box / Cardboard.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

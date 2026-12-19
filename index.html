@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="VR 360">
+  <meta name="theme-color" content="#000000">
+  <title>VR 360 Player</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <canvas id="glCanvas"></canvas>
+
+  <video id="video" playsinline webkit-playsinline preload="auto" loop crossorigin="anonymous"></video>
+  <input id="fileInput" type="file" accept="video/*">
+
+  <!-- Welcome Overlay -->
+  <div id="welcomeOverlay" class="overlay">
+    <div class="welcome-card">
+      <div class="welcome-badge">PWA • Miễn phí • Chạy offline</div>
+      <h1>VR 360° Player</h1>
+      <p class="welcome-desc">
+        Phát trực tiếp video VR 360° / 180° có sẵn trong <strong>Ảnh</strong> hoặc <strong>Tệp</strong> trên iPhone. Không tải video lên mạng.
+      </p>
+      <div class="welcome-actions">
+        <button id="btnPickWelcome" class="btn btn-primary btn-lg" type="button">
+          Chọn video VR 360° trên iPhone
+        </button>
+        <button id="btnDemoMode" class="btn btn-secondary" type="button">
+          Thử chế độ Kính VR (lưới 360°)
+        </button>
+      </div>
+      <div class="welcome-tip">
+        <strong>Mẹo toàn màn hình:</strong> Trên Safari iPhone, bấm <strong>Chia sẻ (⎙) → Thêm vào Màn hình chính</strong> để mở như app thật, ẩn thanh địa chỉ.
+      </div>
+    </div>
+  </div>
+
+  <!-- 5-Second Delay Countdown Overlay -->
+  <div id="countdownOverlay" class="overlay hidden" aria-live="polite">
+    <div class="countdown-box">
+      <div class="countdown-label">Lắp iPhone vào kính VR…</div>
+      <div id="countdownNumber" class="countdown-number">5</div>
+      <button id="btnCancelCountdown" class="btn btn-secondary" type="button">Hủy</button>
+    </div>
+  </div>
+
+  <!-- Auto-Hiding HUD -->
+  <div id="hud">
+    <header class="hud-bar hud-top">
+      <div class="hud-group">
+        <button id="btnPick" class="btn btn-primary" type="button">Mở video</button>
+        <span id="fileName" class="file-name">Chế độ lưới 360°</span>
+      </div>
+      <div class="hud-group hud-actions">
+        <button id="btnVR" class="btn" type="button" aria-pressed="false">Kính VR</button>
+        <button id="btnGyro" class="btn" type="button" aria-pressed="false">Gyro</button>
+        <button id="btnRecenter" class="btn" type="button">Đặt lại góc</button>
+        <button id="btnSettings" class="btn" type="button" aria-expanded="false">Cài đặt</button>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Panel -->
+    <aside id="settingsPanel" class="settings-panel hidden" aria-label="Cài đặt VR">
+      <div class="settings-header">
+        <h2>Cài đặt VR</h2>
+        <button id="btnCloseSettings" class="btn btn-sm" type="button">Đóng</button>
+      </div>
+
+      <div class="setting-row">
+        <label for="projectionSelect">Định dạng video</label>
+        <select id="projectionSelect">
+          <option value="mono">360° Thường (2D Mono)</option>
+          <option value="tb">360° 3D Trên-Dưới (Over-Under)</option>
+          <option value="sbs">360° 3D Trái-Phải (Side-by-Side)</option>
+          <option value="vr180">180° 3D Trái-Phải (VR180)</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="distortionRange">Độ méo thấu kính</label>
+          <span id="distortionVal" class="setting-val">0.18</span>
+        </div>
+        <input id="distortionRange" type="range" min="0" max="0.40" step="0.01" value="0.18">
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="ipdRange">Độ lệch 2 mắt (IPD)</label>
+          <span id="ipdVal" class="setting-val">0.000</span>
+        </div>
+        <input id="ipdRange" type="range" min="-0.15" max="0.15" step="0.005" value="0">
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="fovRange">Góc nhìn (FOV)</label>
+          <span id="fovVal" class="setting-val">90°</span>
+        </div>
+        <input id="fovRange" type="range" min="65" max="115" step="1" value="90">
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="sensitivityRange">Độ nhạy vuốt tay</label>
+          <span id="sensitivityVal" class="setting-val">1.0x</span>
+        </div>
+        <input id="sensitivityRange" type="range" min="0.3" max="2.5" step="0.1" value="1.0">
+      </div>
+
+      <div class="settings-footer">
+        <button id="btnResetSettings" class="btn btn-sm" type="button">Khôi phục mặc định</button>
+        <div id="statusText" class="status-text">Sẵn sàng</div>
+      </div>
+    </aside>
+
+    <footer class="hud-bar hud-bottom">
+      <div class="hud-group">
+        <button id="btnPlay" class="btn btn-primary" type="button">Phát</button>
+        <button id="btnDelayPlay" class="btn" type="button" title="Đếm ngược 5 giây rồi phát ở chế độ Kính VR">⏱ 5s</button>
+      </div>
+      <div class="seek-wrap">
+        <input id="seekBar" type="range" min="0" max="1000" step="1" value="0" aria-label="Tua video">
+        <span id="timeDisplay" class="time-display">00:00 / 00:00</span>
+      </div>
+      <div class="hud-group">
+        <button id="btnLoop" class="btn is-active" type="button" aria-pressed="true">Lặp</button>
+        <button id="btnMute" class="btn" type="button" aria-pressed="false">Tiếng</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
