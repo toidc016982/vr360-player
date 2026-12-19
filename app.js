@@ -844,14 +844,77 @@
     return { v, failOnce };
   }
 
-  function showFinalVideoError(file, mime, code) {
+  async function registerFileInServiceWorker(key, file, mime) {
+    if (!('serviceWorker' in navigator)) return false;
+
+    let controller = navigator.serviceWorker.controller;
+    if (!controller) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        const timer = setTimeout(finish, 1500);
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          clearTimeout(timer);
+          finish();
+        }, { once: true });
+        navigator.serviceWorker.ready.then(() => {
+          if (navigator.serviceWorker.controller) {
+            clearTimeout(timer);
+            finish();
+          }
+        }).catch(() => {});
+      });
+      controller = navigator.serviceWorker.controller;
+    }
+
+    if (!controller) return false;
+
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => resolve(false), 2000);
+      channel.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        resolve(Boolean(ev.data && ev.data.ok));
+      };
+      try {
+        controller.postMessage({ type: 'SET_VIDEO', key, file, mime }, [channel.port2]);
+      } catch {
+        clearTimeout(timer);
+        resolve(false);
+      }
+    });
+  }
+
+  setInterval(() => {
+    if (hasVideo && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      try {
+        navigator.serviceWorker.controller.postMessage({ type: 'PING' });
+      } catch {
+        // Ignore keep-alive errors
+      }
+    }
+  }, 20000);
+
+  async function showFinalVideoError(file, mime, code, codecPromise) {
     centerPlayBtn.classList.add('hidden');
+    let codecInfo = detectedCodecInfo;
+    if (!codecInfo && codecPromise) {
+      try {
+        codecInfo = await codecPromise;
+      } catch {
+        codecInfo = '';
+      }
+    }
     const sizeMB = (file.size / 1048576).toFixed(1);
-    const codecText = detectedCodecInfo ? ` • ${detectedCodecInfo}` : '';
+    const codecText = codecInfo ? ` • ${codecInfo}` : '';
     showToast(
       `Không phát được "${file.name}" (${sizeMB} MB, ${mime}${codecText}, mã ${code}). Hãy chuyển sang MP4 (H.264) hoặc mở file bằng app Aloha Browser.`,
       true,
-      12000
+      14000
     );
   }
 
@@ -860,11 +923,14 @@
     activeFile = file;
     detectedCodecInfo = '';
     const mime = inferVideoMime(file);
+    const ext = mime === 'video/quicktime' ? '.mov' : (mime === 'video/webm' ? '.webm' : '.mp4');
+    const swKey = `${loadId}${ext}`;
 
-    sniffVideoCodec(file).then((info) => {
+    const codecPromise = sniffVideoCodec(file).then((info) => {
       if (loadId === activeLoadId) {
         detectedCodecInfo = info;
       }
+      return info;
     });
 
     if (currentObjectUrl) {
@@ -877,13 +943,35 @@
       : new Blob([file], { type: mime });
     currentObjectUrl = URL.createObjectURL(typedBlob);
 
-    const runStage = (stage) => {
+    const runStage = async (stage) => {
       if (loadId !== activeLoadId) return;
       checkedFirstUpload = false;
       needsFrameUpload = true;
 
-      if (stage === 0 || stage === 1) {
-        const useMime = stage === 0
+      if (stage === 0) {
+        const swReady = await registerFileInServiceWorker(swKey, file, mime);
+        if (loadId !== activeLoadId) return;
+
+        if (swReady) {
+          const { v, failOnce } = createFreshVideo(loadId, () => {
+            runStage(1);
+          });
+          const streamUrl = new URL(`./__local_video__/${swKey}`, window.location.href).href;
+          const source = document.createElement('source');
+          source.src = streamUrl;
+          source.type = mime;
+          source.addEventListener('error', () => failOnce(4));
+          v.appendChild(source);
+          v.load();
+          tryPlayVideo(false);
+          return;
+        }
+        runStage(1);
+        return;
+      }
+
+      if (stage === 1 || stage === 2) {
+        const useMime = stage === 1
           ? mime
           : (mime === 'video/quicktime' ? 'video/mp4' : 'video/quicktime');
 
@@ -901,13 +989,13 @@
         return;
       }
 
-      if (stage === 2 && file.size <= 150 * 1024 * 1024) {
+      if (stage === 3 && file.size <= 100 * 1024 * 1024) {
         showToast('Đang thử cách nạp dự phòng cho iOS Safari...', false, 4000);
         const reader = new FileReader();
         reader.onload = () => {
           if (loadId !== activeLoadId) return;
           const { v } = createFreshVideo(loadId, (errCode) => {
-            showFinalVideoError(file, mime, errCode);
+            showFinalVideoError(file, mime, errCode, codecPromise);
           });
           v.src = reader.result;
           v.load();
@@ -915,14 +1003,14 @@
         };
         reader.onerror = () => {
           if (loadId === activeLoadId) {
-            showFinalVideoError(file, mime, 4);
+            showFinalVideoError(file, mime, 4, codecPromise);
           }
         };
         reader.readAsDataURL(typedBlob);
         return;
       }
 
-      showFinalVideoError(file, mime, 4);
+      showFinalVideoError(file, mime, 4, codecPromise);
     };
 
     runStage(0);
@@ -1149,15 +1237,21 @@
 
   // Initialize
   syncSettingsUI();
-  if (!window.isSecureContext) {
-    setStatus('Lưu ý: Cần mở qua HTTPS (GitHub Pages) để iPhone cấp quyền Gyro.');
-  }
+  setStatus(window.isSecureContext
+    ? 'Sẵn sàng (v4)'
+    : 'Lưu ý: Cần mở qua HTTPS (GitHub Pages) để iPhone cấp quyền Gyro (v4).');
   requestAnimationFrame(renderFrame);
 
-  // Register Service Worker for offline PWA usage
+  // Register Service Worker for offline PWA usage & local range streaming
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js')
+        .then((reg) => {
+          if (reg && typeof reg.update === 'function') {
+            reg.update().catch(() => {});
+          }
+        })
+        .catch(() => {});
     });
   }
 })();
