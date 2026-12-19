@@ -17,8 +17,8 @@
 <body>
   <canvas id="glCanvas"></canvas>
 
-  <video id="video" playsinline webkit-playsinline preload="auto" loop crossorigin="anonymous"></video>
-  <input id="fileInput" type="file" accept="video/*">
+  <video id="video" playsinline webkit-playsinline preload="auto" loop></video>
+  <input id="fileInput" type="file" accept="video/*,.mp4,.mov,.m4v,.webm">
 
   <!-- Welcome Overlay -->
   <div id="welcomeOverlay" class="overlay">
@@ -50,6 +50,9 @@
       <button id="btnCancelCountdown" class="btn btn-secondary" type="button">Hủy</button>
     </div>
   </div>
+
+  <div id="toastBanner" class="toast hidden" role="status"></div>
+  <button id="centerPlayBtn" class="center-play-btn hidden" type="button">▶ Bấm để phát video</button>
 
   <!-- Auto-Hiding HUD -->
   <div id="hud">

@@ -24,6 +24,8 @@
   const countdownOverlay = document.getElementById('countdownOverlay');
   const countdownNumber = document.getElementById('countdownNumber');
   const btnCancelCountdown = document.getElementById('btnCancelCountdown');
+  const toastBanner = document.getElementById('toastBanner');
+  const centerPlayBtn = document.getElementById('centerPlayBtn');
 
   const hud = document.getElementById('hud');
   const btnPick = document.getElementById('btnPick');
@@ -54,7 +56,8 @@
   const btnLoop = document.getElementById('btnLoop');
   const btnMute = document.getElementById('btnMute');
 
-  // Ensure inline playback on iOS Safari
+  // Ensure inline playback on iOS Safari and remove crossorigin for blob: URLs
+  video.removeAttribute('crossorigin');
   video.playsInline = true;
   video.setAttribute('playsinline', '');
   video.setAttribute('webkit-playsinline', '');
@@ -67,7 +70,10 @@
   let isSeeking = false;
   let hudHideTimer = null;
   let countdownTimer = null;
+  let toastTimer = null;
   let wakeLock = null;
+  let needsFrameUpload = false;
+  let checkedFirstUpload = false;
 
   // Orientation & camera state
   let gyroEnabled = false;
@@ -120,6 +126,19 @@
 
   function setStatus(msg) {
     statusText.textContent = msg;
+  }
+
+  function showToast(msg, isError = false, durationMs = 4500) {
+    setStatus(msg);
+    toastBanner.textContent = msg;
+    toastBanner.classList.toggle('is-error', isError);
+    toastBanner.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    if (durationMs > 0) {
+      toastTimer = setTimeout(() => {
+        toastBanner.classList.add('hidden');
+      }, durationMs);
+    }
   }
 
   // --- Quaternion & Matrix Math ---
@@ -377,6 +396,10 @@
   };
 
   // Video texture (NPOT-safe for WebGL1)
+  const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+  let downscaleCanvas = null;
+  let downscaleCtx = null;
+
   const videoTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, videoTex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -394,6 +417,26 @@
     gl.UNSIGNED_BYTE,
     new Uint8Array([0, 0, 0, 255])
   );
+
+  function getUploadSource() {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (vw <= maxTexSize && vh <= maxTexSize) return video;
+
+    const scale = Math.min(maxTexSize / vw, maxTexSize / vh);
+    const tw = Math.max(1, Math.floor(vw * scale));
+    const th = Math.max(1, Math.floor(vh * scale));
+    if (!downscaleCanvas) {
+      downscaleCanvas = document.createElement('canvas');
+      downscaleCtx = downscaleCanvas.getContext('2d');
+    }
+    if (downscaleCanvas.width !== tw || downscaleCanvas.height !== th) {
+      downscaleCanvas.width = tw;
+      downscaleCanvas.height = th;
+    }
+    downscaleCtx.drawImage(video, 0, 0, tw, th);
+    return downscaleCanvas;
+  }
 
   function resizeCanvas() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
@@ -419,15 +462,26 @@
     resizeCanvas();
     updateRotationMatrix();
 
-    const videoReady = hasVideo && video.readyState >= 2;
-    if (videoReady) {
+    const videoReady = hasVideo && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
+    if (videoReady && (!video.paused || needsFrameUpload)) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, videoTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       try {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-      } catch {
-        // Ignore transient frame upload errors during seeking/loading
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, getUploadSource());
+        needsFrameUpload = false;
+        if (!checkedFirstUpload) {
+          checkedFirstUpload = true;
+          const glErr = gl.getError();
+          if (glErr !== gl.NO_ERROR) {
+            showToast(`Lỗi WebGL (${glErr}) khi nạp khung hình video.`, true, 8000);
+          }
+        }
+      } catch (err) {
+        if (!checkedFirstUpload) {
+          checkedFirstUpload = true;
+          showToast(`Không thể vẽ video lên WebGL: ${err && err.message ? err.message : 'Lỗi không xác định'}`, true, 8000);
+        }
       }
     }
 
@@ -612,35 +666,90 @@
     fileInput.click();
   }
 
+  function syncMuteButton() {
+    btnMute.classList.toggle('is-active', video.muted);
+    btnMute.setAttribute('aria-pressed', String(video.muted));
+    btnMute.textContent = video.muted ? 'Tắt tiếng' : 'Tiếng';
+  }
+
+  function tryPlayVideo(fromUserGesture) {
+    const playPromise = video.play();
+    if (!playPromise || typeof playPromise.then !== 'function') {
+      centerPlayBtn.classList.add('hidden');
+      updatePlayButton();
+      requestWakeLock();
+      return;
+    }
+
+    playPromise
+      .then(() => {
+        centerPlayBtn.classList.add('hidden');
+        updatePlayButton();
+        requestWakeLock();
+      })
+      .catch(() => {
+        if (fromUserGesture && !video.muted) {
+          video.muted = true;
+          syncMuteButton();
+          video.play()
+            .then(() => {
+              centerPlayBtn.classList.add('hidden');
+              updatePlayButton();
+              requestWakeLock();
+              showToast('Đang phát (tạm tắt tiếng do iOS chặn tự phát, bấm "Tắt tiếng" để bật lại).', false, 5000);
+            })
+            .catch(() => {
+              updatePlayButton();
+              centerPlayBtn.classList.remove('hidden');
+              showToast('Đã nạp video — bấm nút ▶ giữa màn hình để phát.', false, 6000);
+            });
+        } else {
+          updatePlayButton();
+          centerPlayBtn.classList.remove('hidden');
+          showToast('Đã nạp video — bấm nút ▶ giữa màn hình để phát.', false, 6000);
+        }
+      });
+  }
+
   fileInput.addEventListener('change', () => {
     const file = fileInput.files && fileInput.files[0];
     if (!file) return;
+
+    cancelCountdown();
 
     if (currentObjectUrl) {
       URL.revokeObjectURL(currentObjectUrl);
       currentObjectUrl = null;
     }
 
+    checkedFirstUpload = false;
+    needsFrameUpload = true;
+    video.pause();
+
     currentObjectUrl = URL.createObjectURL(file);
     video.src = currentObjectUrl;
+    video.load();
     hasVideo = true;
     fileNameEl.textContent = file.name;
     welcomeOverlay.classList.add('hidden');
+    centerPlayBtn.classList.remove('hidden');
     showHud(true);
 
-    video.play()
-      .then(() => {
-        updatePlayButton();
-        requestWakeLock();
-      })
-      .catch(() => {
-        updatePlayButton();
-        setStatus('Đã nạp video. Bấm "Phát" để bắt đầu.');
-      });
+    const sizeMB = (file.size / 1048576).toFixed(1);
+    showToast(`Đang nạp "${file.name}" (${sizeMB} MB)...`, false, 4000);
+
+    tryPlayVideo(false);
   });
 
   video.addEventListener('loadedmetadata', () => {
     timeDisplay.textContent = `00:00 / ${formatTime(video.duration)}`;
+    showToast(`Đã nạp: ${video.videoWidth}×${video.videoHeight} • ${formatTime(video.duration)}`, false, 3500);
+  });
+
+  ['loadeddata', 'canplay', 'seeked', 'playing'].forEach((evt) => {
+    video.addEventListener(evt, () => {
+      needsFrameUpload = true;
+    });
   });
 
   video.addEventListener('timeupdate', () => {
@@ -649,10 +758,22 @@
     timeDisplay.textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;
   });
 
-  video.addEventListener('play', updatePlayButton);
-  video.addEventListener('pause', updatePlayButton);
+  video.addEventListener('play', () => {
+    centerPlayBtn.classList.add('hidden');
+    updatePlayButton();
+  });
+
+  video.addEventListener('pause', () => {
+    updatePlayButton();
+    if (hasVideo && countdownOverlay.classList.contains('hidden')) {
+      centerPlayBtn.classList.remove('hidden');
+    }
+  });
+
   video.addEventListener('error', () => {
-    setStatus('Không thể phát định dạng video này trên iOS. Hãy dùng MP4 (H.264/HEVC) hoặc MOV.');
+    const code = video.error ? video.error.code : 0;
+    centerPlayBtn.classList.add('hidden');
+    showToast(`Lỗi phát video (mã ${code}). iOS Safari chỉ hỗ trợ MP4 (H.264/HEVC) hoặc MOV, không hỗ trợ MKV/VP9/AV1.`, true, 10000);
   });
 
   // --- UI Controls ---
@@ -708,13 +829,22 @@
     showHud(true);
   });
 
+  centerPlayBtn.addEventListener('click', () => {
+    if (!hasVideo) {
+      openFilePicker();
+      return;
+    }
+    tryPlayVideo(true);
+    showHud(true);
+  });
+
   btnPlay.addEventListener('click', () => {
     if (!hasVideo) {
       openFilePicker();
       return;
     }
     if (video.paused) {
-      video.play().then(requestWakeLock).catch(() => {});
+      tryPlayVideo(true);
     } else {
       video.pause();
     }
@@ -727,7 +857,12 @@
     countdownOverlay.classList.add('hidden');
   }
 
-  btnCancelCountdown.addEventListener('click', cancelCountdown);
+  btnCancelCountdown.addEventListener('click', () => {
+    cancelCountdown();
+    if (hasVideo && video.paused) {
+      centerPlayBtn.classList.remove('hidden');
+    }
+  });
 
   btnDelayPlay.addEventListener('click', () => {
     if (!hasVideo) {
@@ -735,7 +870,17 @@
       return;
     }
     cancelCountdown();
-    video.pause();
+    centerPlayBtn.classList.add('hidden');
+
+    // Synchronously unlock <video> inside user gesture so post-countdown play() succeeds on iOS
+    const unlockPromise = video.play();
+    if (unlockPromise && typeof unlockPromise.then === 'function') {
+      unlockPromise
+        .then(() => {
+          if (countdownTimer) video.pause();
+        })
+        .catch(() => {});
+    }
 
     if (!isStereo) {
       isStereo = true;
@@ -756,7 +901,7 @@
       if (remain <= 0) {
         cancelCountdown();
         recenterView();
-        video.play().catch(() => {});
+        tryPlayVideo(false);
         hud.classList.add('hud-hidden');
       } else {
         countdownNumber.textContent = String(remain);
@@ -789,9 +934,7 @@
 
   btnMute.addEventListener('click', () => {
     video.muted = !video.muted;
-    btnMute.classList.toggle('is-active', video.muted);
-    btnMute.setAttribute('aria-pressed', String(video.muted));
-    btnMute.textContent = video.muted ? 'Tắt tiếng' : 'Tiếng';
+    syncMuteButton();
     showHud(true);
   });
 

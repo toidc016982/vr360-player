@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vr360-player-v1';
+const CACHE_NAME = 'vr360-player-v2';
 const ASSETS = [
   './',
   './index.html',
