@@ -79,6 +79,11 @@
   let activeLoadId = 0;
   let activeFile = null;
   let detectedCodecInfo = '';
+  let texAllocatedW = 0;
+  let texAllocatedH = 0;
+  let lastUploadedTime = -1;
+  let hasRVFC = false;
+  let usingServiceWorkerStream = false;
 
   // Orientation & camera state
   let gyroEnabled = false;
@@ -229,14 +234,19 @@
     setStatus('Đã đặt lại hướng nhìn về phía trước.');
   }
 
-  // --- WebGL1 Setup ---
-  const gl = canvas.getContext('webgl', {
+  // --- WebGL2 (preferred) / WebGL1 Setup ---
+  const glOpts = {
     alpha: false,
     antialias: false,
     depth: false,
     stencil: false,
     powerPreference: 'high-performance'
-  });
+  };
+  let gl = canvas.getContext('webgl2', glOpts);
+  const isWebGL2 = Boolean(gl);
+  if (!gl) {
+    gl = canvas.getContext('webgl', glOpts);
+  }
 
   if (!gl) {
     setStatus('Trình duyệt không hỗ trợ WebGL.');
@@ -261,10 +271,11 @@
 
     uniform sampler2D uTex;
     uniform mat3 uRotMatrix;
-    uniform vec2 uResolution;
+    uniform float uEyeAspect;
+    uniform float uInvAspectSq;
     uniform int uStereo;
     uniform int uProjection;
-    uniform float uFov;
+    uniform float uTanHalfFov;
     uniform float uDistortion;
     uniform float uIpdShift;
     uniform int uHasVideo;
@@ -300,23 +311,20 @@
         p.x += (eye == 0) ? -uIpdShift : uIpdShift;
       }
 
-      float eyeWidth = (uStereo == 1) ? (uResolution.x * 0.5) : uResolution.x;
-      float eyeAspect = eyeWidth / max(1.0, uResolution.y);
-      vec2 pc = vec2(p.x * eyeAspect, p.y);
+      vec2 pc = vec2(p.x * uEyeAspect, p.y);
 
       vec2 pd = pc;
       if (uStereo == 1 && uDistortion > 0.001) {
-        float r2 = dot(pc, pc) / max(1.0, eyeAspect * eyeAspect);
+        float r2 = dot(pc, pc) * uInvAspectSq;
         float distScale = 1.0 + uDistortion * r2 + (uDistortion * 0.4) * r2 * r2;
         pd = pc * distScale;
-        if (abs(pd.x) > eyeAspect || abs(pd.y) > 1.0) {
+        if (abs(pd.x) > uEyeAspect || abs(pd.y) > 1.0) {
           gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
           return;
         }
       }
 
-      float t = tan(radians(uFov) * 0.5);
-      vec3 rayCam = normalize(vec3(pd.x * t, pd.y * t, -1.0));
+      vec3 rayCam = normalize(vec3(pd.x * uTanHalfFov, pd.y * uTanHalfFov, -1.0));
       vec3 dir = normalize(uRotMatrix * rayCam);
 
       float lon = atan(dir.x, -dir.z);
@@ -391,22 +399,25 @@
   const uniforms = {
     uTex: gl.getUniformLocation(program, 'uTex'),
     uRotMatrix: gl.getUniformLocation(program, 'uRotMatrix'),
-    uResolution: gl.getUniformLocation(program, 'uResolution'),
+    uEyeAspect: gl.getUniformLocation(program, 'uEyeAspect'),
+    uInvAspectSq: gl.getUniformLocation(program, 'uInvAspectSq'),
     uStereo: gl.getUniformLocation(program, 'uStereo'),
     uProjection: gl.getUniformLocation(program, 'uProjection'),
-    uFov: gl.getUniformLocation(program, 'uFov'),
+    uTanHalfFov: gl.getUniformLocation(program, 'uTanHalfFov'),
     uDistortion: gl.getUniformLocation(program, 'uDistortion'),
     uIpdShift: gl.getUniformLocation(program, 'uIpdShift'),
     uHasVideo: gl.getUniformLocation(program, 'uHasVideo')
   };
 
-  // Video texture (NPOT-safe for WebGL1)
+  // Video texture (NPOT-safe)
   const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
   let downscaleCanvas = null;
   let downscaleCtx = null;
 
   const videoTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, videoTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -426,9 +437,12 @@
   function getUploadSource() {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    if (vw <= maxTexSize && vh <= maxTexSize) return video;
+    if (vw <= maxTexSize && vh <= maxTexSize) {
+      return { src: video, w: vw, h: vh };
+    }
 
-    const scale = Math.min(maxTexSize / vw, maxTexSize / vh);
+    const cap = Math.min(maxTexSize, 2048);
+    const scale = Math.min(cap / vw, cap / vh);
     const tw = Math.max(1, Math.floor(vw * scale));
     const th = Math.max(1, Math.floor(vh * scale));
     if (!downscaleCanvas) {
@@ -440,11 +454,11 @@
       downscaleCanvas.height = th;
     }
     downscaleCtx.drawImage(video, 0, 0, tw, th);
-    return downscaleCanvas;
+    return { src: downscaleCanvas, w: tw, h: th };
   }
 
   function resizeCanvas() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const w = Math.max(1, Math.floor(window.innerWidth * dpr));
     const h = Math.max(1, Math.floor(window.innerHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -468,12 +482,24 @@
     updateRotationMatrix();
 
     const videoReady = hasVideo && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
-    if (videoReady && (!video.paused || needsFrameUpload)) {
+    const shouldUpload = videoReady && (
+      needsFrameUpload || (!hasRVFC && !video.paused && video.currentTime !== lastUploadedTime)
+    );
+
+    if (shouldUpload) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, videoTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       try {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, getUploadSource());
+        const { src, w, h } = getUploadSource();
+        if (w === texAllocatedW && h === texAllocatedH) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+          texAllocatedW = w;
+          texAllocatedH = h;
+        }
+        lastUploadedTime = video.currentTime;
         needsFrameUpload = false;
         if (!checkedFirstUpload) {
           checkedFirstUpload = true;
@@ -490,12 +516,18 @@
       }
     }
 
+    const eyeWidth = isStereo ? (canvas.width * 0.5) : canvas.width;
+    const eyeAspect = eyeWidth / Math.max(1, canvas.height);
+    const invAspectSq = 1.0 / Math.max(1.0, eyeAspect * eyeAspect);
+    const tanHalfFov = Math.tan(settings.fov * DEG2RAD * 0.5);
+
     gl.uniform1i(uniforms.uTex, 0);
     gl.uniformMatrix3fv(uniforms.uRotMatrix, false, rotMatrix);
-    gl.uniform2f(uniforms.uResolution, canvas.width, canvas.height);
+    gl.uniform1f(uniforms.uEyeAspect, eyeAspect);
+    gl.uniform1f(uniforms.uInvAspectSq, invAspectSq);
     gl.uniform1i(uniforms.uStereo, isStereo ? 1 : 0);
     gl.uniform1i(uniforms.uProjection, getProjectionIndex());
-    gl.uniform1f(uniforms.uFov, settings.fov);
+    gl.uniform1f(uniforms.uTanHalfFov, tanHalfFov);
     gl.uniform1f(uniforms.uDistortion, settings.distortion);
     gl.uniform1f(uniforms.uIpdShift, settings.ipd);
     gl.uniform1i(uniforms.uHasVideo, videoReady ? 1 : 0);
@@ -840,6 +872,19 @@
     canvas.insertAdjacentElement('afterend', v);
     video = v;
 
+    texAllocatedW = 0;
+    texAllocatedH = 0;
+    lastUploadedTime = -1;
+    hasRVFC = typeof v.requestVideoFrameCallback === 'function';
+    if (hasRVFC) {
+      const onVideoFrame = () => {
+        if (loadId !== activeLoadId) return;
+        needsFrameUpload = true;
+        v.requestVideoFrameCallback(onVideoFrame);
+      };
+      v.requestVideoFrameCallback(onVideoFrame);
+    }
+
     const failOnce = bindVideoEvents(v, loadId, onStageFail);
     return { v, failOnce };
   }
@@ -890,7 +935,7 @@
   }
 
   setInterval(() => {
-    if (hasVideo && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
+    if (hasVideo && usingServiceWorkerStream && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
       try {
         navigator.serviceWorker.controller.postMessage({ type: 'PING' });
       } catch {
@@ -948,13 +993,31 @@
       checkedFirstUpload = false;
       needsFrameUpload = true;
 
+      // Stage 0: Direct blob: URL via <source> (fastest for 4GB+ faststart MP4s, zero SW IPC)
       if (stage === 0) {
+        usingServiceWorkerStream = false;
+        const { v, failOnce } = createFreshVideo(loadId, () => {
+          runStage(1);
+        });
+        const source = document.createElement('source');
+        source.src = currentObjectUrl;
+        source.type = mime;
+        source.addEventListener('error', () => failOnce(4));
+        v.appendChild(source);
+        v.load();
+        tryPlayVideo(false);
+        return;
+      }
+
+      // Stage 1: Service Worker HTTP 206 Range streaming fallback
+      if (stage === 1) {
         const swReady = await registerFileInServiceWorker(swKey, file, mime);
         if (loadId !== activeLoadId) return;
 
         if (swReady) {
+          usingServiceWorkerStream = true;
           const { v, failOnce } = createFreshVideo(loadId, () => {
-            runStage(1);
+            runStage(2);
           });
           const streamUrl = new URL(`./__local_video__/${swKey}`, window.location.href).href;
           const source = document.createElement('source');
@@ -966,22 +1029,20 @@
           tryPlayVideo(false);
           return;
         }
-        runStage(1);
+        runStage(2);
         return;
       }
 
-      if (stage === 1 || stage === 2) {
-        const useMime = stage === 1
-          ? mime
-          : (mime === 'video/quicktime' ? 'video/mp4' : 'video/quicktime');
-
+      // Stage 2: Alternate MIME blob fallback
+      if (stage === 2) {
+        usingServiceWorkerStream = false;
+        const altMime = mime === 'video/quicktime' ? 'video/mp4' : 'video/quicktime';
         const { v, failOnce } = createFreshVideo(loadId, () => {
-          runStage(stage + 1);
+          runStage(3);
         });
-
         const source = document.createElement('source');
         source.src = currentObjectUrl;
-        source.type = useMime;
+        source.type = altMime;
         source.addEventListener('error', () => failOnce(4));
         v.appendChild(source);
         v.load();
@@ -989,7 +1050,9 @@
         return;
       }
 
-      if (stage === 3 && file.size <= 100 * 1024 * 1024) {
+      // Stage 3: Data URL fallback only for smaller files (<= 80 MB)
+      if (stage === 3 && file.size <= 80 * 1024 * 1024) {
+        usingServiceWorkerStream = false;
         showToast('Đang thử cách nạp dự phòng cho iOS Safari...', false, 4000);
         const reader = new FileReader();
         reader.onload = () => {
@@ -1237,9 +1300,10 @@
 
   // Initialize
   syncSettingsUI();
+  const glLabel = isWebGL2 ? 'WebGL2' : 'WebGL1';
   setStatus(window.isSecureContext
-    ? 'Sẵn sàng (v4)'
-    : 'Lưu ý: Cần mở qua HTTPS (GitHub Pages) để iPhone cấp quyền Gyro (v4).');
+    ? `Sẵn sàng (v5 • ${glLabel} • maxTex ${maxTexSize})`
+    : `Lưu ý: Cần mở qua HTTPS (GitHub Pages) để iPhone cấp quyền Gyro (v5 • ${glLabel}).`);
   requestAnimationFrame(renderFrame);
 
   // Register Service Worker for offline PWA usage & local range streaming
