@@ -14,7 +14,7 @@
 
   // DOM elements
   const canvas = document.getElementById('glCanvas');
-  const video = document.getElementById('video');
+  let video = document.getElementById('video');
   const fileInput = document.getElementById('fileInput');
 
   const welcomeOverlay = document.getElementById('welcomeOverlay');
@@ -74,6 +74,11 @@
   let wakeLock = null;
   let needsFrameUpload = false;
   let checkedFirstUpload = false;
+  let currentLoop = true;
+  let currentMuted = false;
+  let activeLoadId = 0;
+  let activeFile = null;
+  let detectedCodecInfo = '';
 
   // Orientation & camera state
   let gyroEnabled = false;
@@ -689,6 +694,7 @@
       })
       .catch(() => {
         if (fromUserGesture && !video.muted) {
+          currentMuted = true;
           video.muted = true;
           syncMuteButton();
           video.play()
@@ -711,24 +717,222 @@
       });
   }
 
-  fileInput.addEventListener('change', () => {
-    const file = fileInput.files && fileInput.files[0];
-    if (!file) return;
+  function inferVideoMime(file) {
+    if (file.type && file.type.startsWith('video/')) return file.type;
+    const name = (file.name || '').toLowerCase();
+    if (name.endsWith('.mov')) return 'video/quicktime';
+    if (name.endsWith('.webm')) return 'video/webm';
+    if (name.endsWith('.m4v') || name.endsWith('.mp4')) return 'video/mp4';
+    return 'video/mp4';
+  }
 
-    cancelCountdown();
+  async function sniffVideoCodec(file) {
+    try {
+      const chunk = 131072;
+      const headBuf = await file.slice(0, Math.min(chunk, file.size)).arrayBuffer();
+      const headBytes = new Uint8Array(headBuf);
+      let ascii = '';
+      for (let i = 0; i < headBytes.length; i++) {
+        const b = headBytes[i];
+        ascii += (b >= 32 && b <= 126) ? String.fromCharCode(b) : ' ';
+      }
+      if (file.size > chunk) {
+        const tailStart = Math.max(chunk, file.size - chunk);
+        const tailBuf = await file.slice(tailStart, file.size).arrayBuffer();
+        const tailBytes = new Uint8Array(tailBuf);
+        ascii += ' ';
+        for (let i = 0; i < tailBytes.length; i++) {
+          const b = tailBytes[i];
+          ascii += (b >= 32 && b <= 126) ? String.fromCharCode(b) : ' ';
+        }
+      }
+
+      if (headBytes.length >= 4 && headBytes[0] === 0x1a && headBytes[1] === 0x45 && headBytes[2] === 0xdf && headBytes[3] === 0xa3) {
+        return ascii.toLowerCase().includes('webm') ? 'WebM (Safari iOS hỗ trợ hạn chế)' : 'MKV (iOS Safari không hỗ trợ)';
+      }
+      if (ascii.startsWith('RIFF') && ascii.includes('AVI ')) {
+        return 'AVI (iOS Safari không hỗ trợ)';
+      }
+      if (ascii.includes('ftyp')) {
+        if (ascii.includes('avc1') || ascii.includes('avc3')) return 'MP4/MOV (H.264)';
+        if (ascii.includes('hvc1')) return 'MP4/MOV (HEVC hvc1)';
+        if (ascii.includes('hev1')) return 'MP4/MOV (HEVC hev1 — Safari thường từ chối hev1)';
+        if (ascii.includes('vp09') || ascii.includes('vp08')) return 'MP4 (VP9/VP8 — iOS Safari không hỗ trợ)';
+        if (ascii.includes('av01')) return 'MP4 (AV1 — iOS Safari không hỗ trợ)';
+        return 'MP4/MOV (codec khác)';
+      }
+      return 'Không rõ định dạng';
+    } catch {
+      return 'Không rõ định dạng';
+    }
+  }
+
+  function bindVideoEvents(v, loadId, onStageFail) {
+    let stageFailed = false;
+    const failOnce = (code) => {
+      if (loadId !== activeLoadId || stageFailed) return;
+      stageFailed = true;
+      onStageFail(code);
+    };
+
+    v.addEventListener('loadedmetadata', () => {
+      if (loadId !== activeLoadId) return;
+      timeDisplay.textContent = `00:00 / ${formatTime(v.duration)}`;
+      showToast(`Đã nạp: ${v.videoWidth}×${v.videoHeight} • ${formatTime(v.duration)}`, false, 3500);
+    });
+
+    ['loadeddata', 'canplay', 'seeked', 'playing'].forEach((evt) => {
+      v.addEventListener(evt, () => {
+        if (loadId !== activeLoadId) return;
+        needsFrameUpload = true;
+      });
+    });
+
+    v.addEventListener('timeupdate', () => {
+      if (loadId !== activeLoadId) return;
+      if (isSeeking || !Number.isFinite(v.duration) || v.duration <= 0) return;
+      seekBar.value = String(Math.round((v.currentTime / v.duration) * 1000));
+      timeDisplay.textContent = `${formatTime(v.currentTime)} / ${formatTime(v.duration)}`;
+    });
+
+    v.addEventListener('play', () => {
+      if (loadId !== activeLoadId) return;
+      centerPlayBtn.classList.add('hidden');
+      updatePlayButton();
+    });
+
+    v.addEventListener('pause', () => {
+      if (loadId !== activeLoadId) return;
+      updatePlayButton();
+      if (hasVideo && countdownOverlay.classList.contains('hidden')) {
+        centerPlayBtn.classList.remove('hidden');
+      }
+    });
+
+    v.addEventListener('error', () => {
+      failOnce(v.error ? v.error.code : 4);
+    });
+
+    return failOnce;
+  }
+
+  function createFreshVideo(loadId, onStageFail) {
+    const old = video;
+    if (old) {
+      try {
+        old.pause();
+        old.removeAttribute('src');
+        old.innerHTML = '';
+        old.remove();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    const v = document.createElement('video');
+    v.id = 'video';
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.preload = 'auto';
+    v.loop = currentLoop;
+    v.muted = currentMuted;
+    canvas.insertAdjacentElement('afterend', v);
+    video = v;
+
+    const failOnce = bindVideoEvents(v, loadId, onStageFail);
+    return { v, failOnce };
+  }
+
+  function showFinalVideoError(file, mime, code) {
+    centerPlayBtn.classList.add('hidden');
+    const sizeMB = (file.size / 1048576).toFixed(1);
+    const codecText = detectedCodecInfo ? ` • ${detectedCodecInfo}` : '';
+    showToast(
+      `Không phát được "${file.name}" (${sizeMB} MB, ${mime}${codecText}, mã ${code}). Hãy chuyển sang MP4 (H.264) hoặc mở file bằng app Aloha Browser.`,
+      true,
+      12000
+    );
+  }
+
+  function loadFileWithFallback(file) {
+    const loadId = ++activeLoadId;
+    activeFile = file;
+    detectedCodecInfo = '';
+    const mime = inferVideoMime(file);
+
+    sniffVideoCodec(file).then((info) => {
+      if (loadId === activeLoadId) {
+        detectedCodecInfo = info;
+      }
+    });
 
     if (currentObjectUrl) {
       URL.revokeObjectURL(currentObjectUrl);
       currentObjectUrl = null;
     }
 
-    checkedFirstUpload = false;
-    needsFrameUpload = true;
-    video.pause();
+    const typedBlob = (file.type && file.type.startsWith('video/'))
+      ? file
+      : new Blob([file], { type: mime });
+    currentObjectUrl = URL.createObjectURL(typedBlob);
 
-    currentObjectUrl = URL.createObjectURL(file);
-    video.src = currentObjectUrl;
-    video.load();
+    const runStage = (stage) => {
+      if (loadId !== activeLoadId) return;
+      checkedFirstUpload = false;
+      needsFrameUpload = true;
+
+      if (stage === 0 || stage === 1) {
+        const useMime = stage === 0
+          ? mime
+          : (mime === 'video/quicktime' ? 'video/mp4' : 'video/quicktime');
+
+        const { v, failOnce } = createFreshVideo(loadId, () => {
+          runStage(stage + 1);
+        });
+
+        const source = document.createElement('source');
+        source.src = currentObjectUrl;
+        source.type = useMime;
+        source.addEventListener('error', () => failOnce(4));
+        v.appendChild(source);
+        v.load();
+        tryPlayVideo(false);
+        return;
+      }
+
+      if (stage === 2 && file.size <= 150 * 1024 * 1024) {
+        showToast('Đang thử cách nạp dự phòng cho iOS Safari...', false, 4000);
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (loadId !== activeLoadId) return;
+          const { v } = createFreshVideo(loadId, (errCode) => {
+            showFinalVideoError(file, mime, errCode);
+          });
+          v.src = reader.result;
+          v.load();
+          tryPlayVideo(false);
+        };
+        reader.onerror = () => {
+          if (loadId === activeLoadId) {
+            showFinalVideoError(file, mime, 4);
+          }
+        };
+        reader.readAsDataURL(typedBlob);
+        return;
+      }
+
+      showFinalVideoError(file, mime, 4);
+    };
+
+    runStage(0);
+  }
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+
+    cancelCountdown();
     hasVideo = true;
     fileNameEl.textContent = file.name;
     welcomeOverlay.classList.add('hidden');
@@ -738,42 +942,7 @@
     const sizeMB = (file.size / 1048576).toFixed(1);
     showToast(`Đang nạp "${file.name}" (${sizeMB} MB)...`, false, 4000);
 
-    tryPlayVideo(false);
-  });
-
-  video.addEventListener('loadedmetadata', () => {
-    timeDisplay.textContent = `00:00 / ${formatTime(video.duration)}`;
-    showToast(`Đã nạp: ${video.videoWidth}×${video.videoHeight} • ${formatTime(video.duration)}`, false, 3500);
-  });
-
-  ['loadeddata', 'canplay', 'seeked', 'playing'].forEach((evt) => {
-    video.addEventListener(evt, () => {
-      needsFrameUpload = true;
-    });
-  });
-
-  video.addEventListener('timeupdate', () => {
-    if (isSeeking || !Number.isFinite(video.duration) || video.duration <= 0) return;
-    seekBar.value = String(Math.round((video.currentTime / video.duration) * 1000));
-    timeDisplay.textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;
-  });
-
-  video.addEventListener('play', () => {
-    centerPlayBtn.classList.add('hidden');
-    updatePlayButton();
-  });
-
-  video.addEventListener('pause', () => {
-    updatePlayButton();
-    if (hasVideo && countdownOverlay.classList.contains('hidden')) {
-      centerPlayBtn.classList.remove('hidden');
-    }
-  });
-
-  video.addEventListener('error', () => {
-    const code = video.error ? video.error.code : 0;
-    centerPlayBtn.classList.add('hidden');
-    showToast(`Lỗi phát video (mã ${code}). iOS Safari chỉ hỗ trợ MP4 (H.264/HEVC) hoặc MOV, không hỗ trợ MKV/VP9/AV1.`, true, 10000);
+    loadFileWithFallback(file);
   });
 
   // --- UI Controls ---
@@ -926,14 +1095,16 @@
   });
 
   btnLoop.addEventListener('click', () => {
-    video.loop = !video.loop;
-    btnLoop.classList.toggle('is-active', video.loop);
-    btnLoop.setAttribute('aria-pressed', String(video.loop));
+    currentLoop = !currentLoop;
+    video.loop = currentLoop;
+    btnLoop.classList.toggle('is-active', currentLoop);
+    btnLoop.setAttribute('aria-pressed', String(currentLoop));
     showHud(true);
   });
 
   btnMute.addEventListener('click', () => {
-    video.muted = !video.muted;
+    currentMuted = !currentMuted;
+    video.muted = currentMuted;
     syncMuteButton();
     showHud(true);
   });
